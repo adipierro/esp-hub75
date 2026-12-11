@@ -171,6 +171,7 @@ class I2sDma : public PlatformDma {
   int active_idx_;  // CPU draws to buffers[active_idx_]
 
   size_t descriptor_count_;  // Number of descriptors per chain
+  uint32_t hub12_frame_time_us_ = 0;
 
   // Brightness control (implementation of base class interface)
   uint8_t basis_brightness_;  // 1-255

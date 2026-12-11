@@ -43,6 +43,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
+#include <freertos/task.h>
 #include "../../panels/hub12_mapping.h"
 
 static const char *const TAG = "I2sDma";
@@ -819,6 +820,7 @@ void I2sDma::calculate_bcm_timings() {
     // Calculate refresh rate
     const float time_per_row_us = transmissions * buffer_time_us;
     const float time_per_frame_us = time_per_row_us * num_rows_;
+    if (config_.hub12.enabled) hub12_frame_time_us_ = static_cast<uint32_t>(time_per_frame_us) + 1;
     actual_hz = (int) (1000000.0f / time_per_frame_us);
 
     ESP_LOGD(TAG, "Testing lsbMsbTransitionBit=%d: %d transmissions/row, %d Hz", lsbMsbTransitionBit_, transmissions,
@@ -1136,7 +1138,9 @@ bool I2sDma::build_descriptor_chain_internal(RowBitPlaneBuffer *buffers, lldesc_
             desc->size = length;
             desc->length = length;
             desc->buf = span_buffer + offset;
-            desc->eof = 0;  // EOF only on last descriptor
+            // For HUB12 swaps, acknowledge when DMA has read the first
+            // descriptor of the new frame. The last descriptor also marks EOF.
+            desc->eof = config_.hub12.enabled && config_.double_buffer && desc_idx == 0;
             desc->sosf = 0;
             desc->owner = 1;
             desc->offset = 0;
@@ -1517,12 +1521,41 @@ void I2sDma::flip_buffer() {
   }
 
   if (config_.hub12.enabled) {
-    if (!hub12_dma_active_) {
-      // When idle, changing the visible buffer needs no descriptor handoff.
-      std::swap(front_idx_, active_idx_);
-      update_hub12_refresh();
-      return;
+    if (hub12_dma_active_) {
+      auto *next = descriptors_[active_idx_];
+      auto &tail = descriptors_[front_idx_][descriptor_count_ - 1];
+      next[descriptor_count_ - 1].qe.stqe_next = next;
+      i2s_dev_->int_clr.out_eof = 1;
+      // Publish both the new frame contents and its self-loop before DMA can
+      // follow the link out of the current frame.
+      __atomic_store_n(&tail.qe.stqe_next, next, __ATOMIC_RELEASE);
+
+      const uintptr_t first = reinterpret_cast<uintptr_t>(next);
+      const uintptr_t last = reinterpret_cast<uintptr_t>(&next[descriptor_count_ - 1]);
+      // DMA may already have fetched the old tail. Allow another frame for
+      // it to pick up the link, plus a tick for the task to observe completion.
+      const int64_t deadline = esp_timer_get_time() + 3LL * hub12_frame_time_us_ +
+                               2LL * portTICK_PERIOD_MS * 1000;
+      while (true) {
+        if (i2s_dev_->int_raw.out_eof) {
+          const uintptr_t completed = i2s_dev_->out_eof_des_addr;
+          if (completed == first || completed == last) break;
+        }
+        if (esp_timer_get_time() >= deadline) {
+          // Do not hand the old buffer back to the caller while it might
+          // still be in use. Blank and reset DMA, then resume on the new frame.
+          ESP_LOGW(TAG, "HUB12 DMA frame handoff timed out; restarting refresh");
+          stop_transfer();
+          i2s_dev_->lc_conf.out_rst = 1;
+          i2s_dev_->lc_conf.out_rst = 0;
+          break;
+        }
+        vTaskDelay(1);
+      }
     }
+    std::swap(front_idx_, active_idx_);
+    update_hub12_refresh();
+    return;
   }
 
   // Seamless descriptor chain redirection (no stop/start!)
@@ -1544,8 +1577,6 @@ void I2sDma::flip_buffer() {
 
   // Step 3: Swap indices (after descriptor manipulation)
   std::swap(front_idx_, active_idx_);
-
-  if (config_.hub12.enabled) update_hub12_refresh();
 
   // DMA seamlessly transitions at next frame boundary - no interruption!
 }

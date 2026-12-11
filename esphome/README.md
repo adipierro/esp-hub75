@@ -104,4 +104,4 @@ logs identify it as `HUB75` and may list unused RGB pins as `-1`.
 The full 6×2 array can require more internal DMA memory than is available with
 double buffering. This code and its off/on transitions are unverified on panel
 hardware. See [HUB12 details](../docs/HUB12.md) for timing, memory, caller
-serialization, and the existing double-buffer handoff limitation.
+serialization, and the double-buffer handoff.

@@ -76,11 +76,10 @@ fail if contiguous DMA-capable internal RAM is unavailable. Actual refresh,
 grayscale quality, LAT/CLK timing, ghosting and maximum practical dimensions
 still require measurement on hardware.
 
-The inherited I2S `flip_buffer()` redirects the DMA chain and returns before
-the next frame boundary. Drawing into the newly selected back buffer immediately
-can therefore overlap the end of the old frame. When testing, avoid immediately
-redrawing the old front buffer; measure the transition and synchronize its reuse.
-A confirmed DMA completion signal is needed for a general guarantee.
+HUB12 `flip_buffer()` links the new frame at the end of the current DMA chain.
+It waits for an EOF from the new chain before returning the old buffer to the
+caller. DMA keeps refreshing while the caller waits. If the handoff times out,
+the driver logs a warning, blanks the panel, and restarts with the new frame.
 
 The display interval is shared between bit planes for each scan address and
 buffer. For an eight-by-two display at four-bit depth, the single waveform
