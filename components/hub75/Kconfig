@@ -10,6 +10,15 @@ menu "HUB75 RGB LED Matrix Driver"
             Distinguishes disabled menuconfig options from standalone builds
             that do not load this component's Kconfig.
 
+    config HUB75_C6_STREAM_ISR
+        bool
+        default y if IDF_TARGET_ESP32C6
+        select PARLIO_TX_ISR_CACHE_SAFE
+        help
+            Keep queued C6 transfers advancing in the SDK ISR while flash cache
+            is unavailable. Long stalls can still exhaust the prepared buffers;
+            transaction boundaries and idle output blank the panel.
+
     # ========================================
     # Board Presets (Quick Pin Setup)
     # ========================================
@@ -121,12 +130,10 @@ menu "HUB75 RGB LED Matrix Driver"
             help
                 Height of a single panel in pixels.
 
-                Common values:
-                  - 16 pixels (1/8 scan)
-                  - 32 pixels (1/16 scan)
-                  - 64 pixels (1/32 scan)
-
-                Height determines the required scan pattern.
+                The scan rate (number of row addresses) is derived from the
+                height and the Scan Wiring Pattern: height / 2 for standard
+                panels (e.g. 16 -> 1/8, 32 -> 1/16, 64 -> 1/32), height / 4 for the
+                four-scan wiring patterns.
 
         choice HUB75_SCAN_WIRING
             prompt "Scan Wiring Pattern"
@@ -135,8 +142,8 @@ menu "HUB75 RGB LED Matrix Driver"
                 Internal panel shift register wiring pattern.
 
                 STANDARD works for 95% of panels. If your display shows
-                scrambled/garbled output with correct pins, try one of the
-                1/4 or 1/8 scan variants.
+                scrambled/garbled output with correct pins, try the four-scan
+                variant (1/4, 1/8, 1/10 or 1/16) for your panel's height.
 
                 These patterns are for panels with non-standard internal
                 wiring where shift registers are arranged differently. The
@@ -149,13 +156,13 @@ menu "HUB75 RGB LED Matrix Driver"
                     Standard two-scan wiring (no coordinate remapping needed).
                     Works with most HUB75 panels.
 
-            config HUB75_WIRING_SCAN_1_4_16PX
+            config HUB75_WIRING_SCAN_1_4_16PX_FULL
                 bool "1/4 Scan (16px high panels)"
                 help
                     For 16-pixel high panels with 1/4 scan (4 row addresses).
                     Uses panel-width pixel segments for coordinate remapping.
 
-            config HUB75_WIRING_SCAN_1_8_32PX
+            config HUB75_WIRING_SCAN_1_8_32PX_INTERLEAVED
                 bool "1/8 Scan (32px, 16-pixel interleaved segments)"
                 help
                     For 32-pixel high panels with 1/8 scan (8 row addresses).
@@ -174,18 +181,87 @@ menu "HUB75 RGB LED Matrix Driver"
 
                     Example: 64x32 panel -> DMA buffer 128x8
 
-            config HUB75_WIRING_SCAN_1_8_40PX
-                bool "1/8 Scan (40px high panels)"
+            config HUB75_WIRING_SCAN_1_10_40PX_FULL
+                bool "1/10 Scan (40px high panels)"
                 help
-                    For 40-pixel high panels with 1/8 scan wiring.
+                    For 40-pixel high panels with 1/10 scan (10 row addresses).
                     Uses 10-pixel row block coordinate remapping.
 
-            config HUB75_WIRING_SCAN_1_8_64PX
-                bool "1/8 Scan (64px high panels)"
+            config HUB75_WIRING_SCAN_1_16_64PX_BITSWAP
+                bool "1/16 Scan (64px high panels, bit-swapped row blocks)"
                 help
-                    For 64-pixel high panels with 1/8 scan wiring.
-                    Uses panel-width pixel segments for coordinate remapping.
+                    For 64-pixel high panels with 1/16 scan (16 row addresses).
+                    Uses panel-width pixel segments, with y-coordinate bits 3 and 4
+                    (the 8-row block index) swapped.
         endchoice
+
+        menu "Custom Scan Mapping"
+
+            config HUB75_SCAN_RATE
+                int "Scan rate (row addresses, 0 = from Scan Wiring Pattern)"
+                default 0
+                range 0 32
+                help
+                    Number of row addresses, as printed on the PCB (e.g. "8S" = 8).
+                    Leave at 0 to use the Scan Wiring Pattern.
+
+                    For a panel no wiring pattern covers, keep Scan Wiring Pattern
+                    at Standard and set this to panel height / 4 (four-scan) or
+                    panel height / 8 (eight-scan).
+
+            config HUB75_SCAN_SEGMENT_WIDTH
+                int "Segment width (pixels, 0 = default)"
+                default 0
+                range 0 128
+                depends on HUB75_SCAN_RATE != 0 || !HUB75_WIRING_STANDARD
+                help
+                    Width of each segment of the panel's shift chain. Must divide
+                    the panel width. 0 uses the wiring pattern's default, or the
+                    full panel width for a custom scan rate.
+
+                    If the image appears as shuffled vertical strips, try 4, 8,
+                    16 or 32.
+
+            config HUB75_SCAN_REVERSE_SLOTS
+                bool "Reverse slot order (four-scan: swap the two slots)"
+                default n
+                depends on HUB75_SCAN_RATE != 0 || !HUB75_WIRING_STANDARD
+                help
+                    Reverse which row block goes to which slot of each segment.
+                    Try this if row blocks appear in the wrong order.
+
+            config HUB75_SCAN_ALTERNATE_SEGMENTS
+                bool "Alternate slot order on odd segments"
+                default n
+                depends on HUB75_SCAN_RATE != 0 || !HUB75_WIRING_STANDARD
+                help
+                    Also reverse the slot order on every odd segment. Try this if
+                    every other segment has its row blocks swapped.
+
+            config HUB75_SCAN_REVERSE_EVEN_SLOTS
+                bool "Reverse pixels in even slots (four-scan: first slot)"
+                default n
+                depends on HUB75_SCAN_RATE != 0 || !HUB75_WIRING_STANDARD
+                help
+                    Reverse the pixel order within slots 0 and 2. Try this if
+                    some segments appear mirrored.
+
+            config HUB75_SCAN_REVERSE_ODD_SLOTS
+                bool "Reverse pixels in odd slots (four-scan: second slot)"
+                default n
+                depends on HUB75_SCAN_RATE != 0 || !HUB75_WIRING_STANDARD
+                help
+                    Reverse the pixel order within slots 1 and 3. Try this if
+                    some segments appear mirrored.
+
+            config HUB75_SCAN_REVERSE_BLOCK_ROWS
+                bool "Reverse rows within each row block"
+                default n
+                depends on HUB75_SCAN_RATE != 0 || !HUB75_WIRING_STANDARD
+                help
+                    Reverse the row order within each row block. Try this if rows
+                    appear upside down within each band.
+        endmenu
 
         choice HUB75_SHIFT_DRIVER
             prompt "Shift Driver IC"
@@ -221,7 +297,7 @@ menu "HUB75 RGB LED Matrix Driver"
                 help
                     Initializes DP3246 column driver chips. Row addressing
                     must be configured separately to match the panel.
-                    Auto-enables CLK_PHASE_INVERTED (rising-edge clock).
+                    Auto-enables CLK_PHASE_INVERTED.
 
                     Note: runtime 3-cycle LAT widening is not yet implemented;
                     only the bit-bang init sequence runs. Panels may show
@@ -237,9 +313,8 @@ menu "HUB75 RGB LED Matrix Driver"
                 Most HUB75 panels use standard binary ABCDE row addressing.
                 Some panels use SM5368-style row logic where A/B/C are used as
                 row clock, BK, and row data instead of binary row address bits.
-
-                Note: SM5368 row decoding is currently implemented only on the
-                ESP32-S3 GDMA backend.
+                Panels with 2 or 4 row addresses and direct row drivers use one
+                address line per row.
 
             config HUB75_ROW_DECODER_BINARY
                 bool "Binary ABCDE (Most Panels)"
@@ -253,6 +328,14 @@ menu "HUB75 RGB LED Matrix Driver"
                     SM5368-style row selection where A=row clock, B=BK, and
                     C=row data. Use this for panels that require shift-style
                     row selection instead of binary row addressing.
+
+            config HUB75_ROW_DECODER_DIRECT
+                bool "Direct (one line per row)"
+                help
+                    One active-low address line per row: A/B on panels with 2 row
+                    addresses, A-D on panels with 4. Use this for panels whose row
+                    drivers (often MOSFETs such as 4953) are wired straight to the
+                    address lines with no decoder chip.
         endchoice
 
         choice HUB75_BIT_DEPTH_CHOICE
@@ -660,8 +743,9 @@ menu "HUB75 RGB LED Matrix Driver"
             help
                 Address line E (MSB).
 
-                Required for 64-row panels (1/32 scan).
-                Set to -1 for 32-row or 16-row panels.
+                Required when the panel has more than 16 row addresses,
+                e.g. 64-row (1/32 scan) or 40-row (1/20 scan) standard panels.
+                Set to -1 for 32-row or 16-row standard panels.
 
         comment "Control Signals"
 
@@ -733,16 +817,6 @@ menu "HUB75 RGB LED Matrix Driver"
                 Recommended for applications with frequent full-screen updates
                 or animations that need to be prepared off-screen.
 
-        config HUB75_TEMPORAL_DITHER
-            bool "Enable temporal dithering"
-            default n
-            help
-                Improves color depth perception through temporal dithering.
-                Adds slight CPU overhead during pixel writes.
-
-                Useful for achieving better color gradients when using lower
-                bit depths (8-bit). Has minimal impact on 10/12-bit modes.
-
         config HUB75_CLK_PHASE_INVERTED
             bool "Invert clock phase"
             default y if HUB75_DRIVER_MBI5124
@@ -756,16 +830,6 @@ menu "HUB75 RGB LED Matrix Driver"
                 need this.
 
                 Leave disabled unless your panel specifically requires it.
-
-        config HUB75_IRAM_OPTIMIZATION
-            bool "Place hot functions in IRAM"
-            default y
-            help
-                Places pixel-setting and color conversion functions in IRAM
-                to avoid flash cache stalls during rendering.
-
-                Recommended for best performance. Uses ~2-4 KB of IRAM.
-                Disable only if IRAM space is critically constrained.
 
         config HUB75_EXTERNAL_FRAMEBUFFERS
             bool "Use External Framebuffers"
@@ -837,35 +901,6 @@ menu "HUB75 RGB LED Matrix Driver"
             bool
         config GAMMA_2_2
             bool
-
-    endmenu
-
-    # ========================================
-    # Debug Options
-    # ========================================
-
-    menu "Debug"
-
-        config HUB75_DEBUG_TIMING
-            bool "Enable timing analysis logs"
-            default n
-            help
-                Logs BCM timing calculations, refresh rate predictions,
-                descriptor counts, and lsbMsbTransitionBit values at startup.
-
-                Useful for debugging performance issues or understanding
-                why a particular refresh rate was selected.
-
-        config HUB75_DEBUG_DESCRIPTORS
-            bool "Dump DMA descriptor chain"
-            default n
-            depends on HUB75_DEBUG_TIMING
-            help
-                Logs the full DMA descriptor chain layout at initialization.
-                Shows descriptor addresses, buffer pointers, and repetition counts.
-
-                VERY VERBOSE - use only for debugging DMA-related issues.
-                Output can be several hundred lines for typical configurations.
 
     endmenu
 

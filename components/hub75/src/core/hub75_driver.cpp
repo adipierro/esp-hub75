@@ -19,8 +19,10 @@
 #include "../platforms/gdma/gdma_dma.h"
 #elif defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S2)
 #include "../platforms/i2s/i2s_dma.h"
-#elif defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32C6)
+#elif defined(CONFIG_IDF_TARGET_ESP32P4)
 #include "../platforms/parlio/parlio_dma.h"
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+#include "../platforms/parlio_stream/parlio_stream_dma.h"
 #endif
 
 #include <esp_log.h>
@@ -38,8 +40,10 @@ using namespace hub75;
 using PlatformDMAImpl = GdmaDma;
 #elif defined(CONFIG_IDF_TARGET_ESP32) || defined(CONFIG_IDF_TARGET_ESP32S2)
 using PlatformDMAImpl = I2sDma;
-#elif defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32C6)
+#elif defined(CONFIG_IDF_TARGET_ESP32P4)
 using PlatformDMAImpl = ParlioDma;
+#elif defined(CONFIG_IDF_TARGET_ESP32C6)
+using PlatformDMAImpl = ParlioStreamDma;
 #endif
 
 // ============================================================================
@@ -47,14 +51,17 @@ using PlatformDMAImpl = ParlioDma;
 // ============================================================================
 
 Hub75Driver::Hub75Driver(const Hub75Config &config) : config_(config), running_(false), dma_(nullptr) {
+  // HUB12 always addresses four rows through A/B, including with the default wiring.
+  if (config_.hub12.enabled && config_.scan_wiring == Hub75ScanWiring::STANDARD_TWO_SCAN) {
+    config_.scan_wiring = Hub75ScanWiring::SCAN_1_4_16PX_FULL;
+  }
   ESP_LOGI(TAG, "Driver created for %s (%s)", getPlatformName(), getDMAEngineName());
   ESP_LOGI(TAG, "Panel: %dx%d, Layout: %dx%d, Virtual: %dx%d", (unsigned int) config_.panel_width,
            (unsigned int) config_.panel_height, (unsigned int) config_.layout_cols, (unsigned int) config_.layout_rows,
            (unsigned int) (config_.panel_width * config_.layout_cols),
            (unsigned int) (config_.panel_height * config_.layout_rows));
-  ESP_LOGI(TAG, "Config: %u-bit depth (compile-time), %u row addresses, four-scan: %s", HUB75_BIT_DEPTH,
-           (unsigned int) get_effective_num_rows(config_.scan_wiring, config_.panel_height),
-           is_four_scan_wiring(config_.scan_wiring) ? "yes" : "no");
+  ESP_LOGI(TAG, "Config: %u-bit depth (compile-time), %u row addresses, scan: %s", HUB75_BIT_DEPTH,
+           (unsigned int) get_effective_num_rows(config_), scan_type_name(resolve_scan_geometry(config_)));
 }
 
 Hub75Driver::~Hub75Driver() { end(); }
@@ -80,6 +87,53 @@ bool Hub75Driver::begin() {
     ESP_LOGE(TAG, "Invalid panel layout");
     return false;
   }
+  const ScanConfigError scan_error = resolve_scan_geometry(config_).error;
+  if (scan_error != ScanConfigError::NONE) {
+    ESP_LOGE(TAG, "Invalid scan configuration: %s", scan_config_error_message(scan_error));
+    return false;
+  }
+
+  // Row decoder checks. A valid scan geometry has at least one row address, and at
+  // most 32 with binary addressing.
+  const uint16_t num_rows = get_effective_num_rows(config_);
+  switch (config_.row_decoder) {
+    case Hub75RowDecoder::BINARY: {
+      // A row number needs ceil(log2(num_rows)) address lines, starting at A
+      const int8_t address_pins[] = {config_.pins.a, config_.pins.b, config_.pins.c, config_.pins.d, config_.pins.e};
+      int lines = 0;
+      while ((1u << lines) < num_rows) {
+        lines++;
+      }
+      for (int i = 0; i < lines; i++) {
+        if (address_pins[i] < 0) {
+          ESP_LOGE(TAG, "%u row addresses need address pins A-%c, but pin %c is unset", (unsigned int) num_rows,
+                   'A' + lines - 1, 'A' + i);
+          return false;
+        }
+      }
+      break;
+    }
+    case Hub75RowDecoder::SM5368:
+      if (config_.pins.a < 0 || config_.pins.b < 0 || config_.pins.c < 0) {
+        ESP_LOGE(TAG, "SM5368 row decoder needs pins A, B and C");
+        return false;
+      }
+      break;
+    case Hub75RowDecoder::DIRECT: {
+      if (num_rows != 2 && num_rows != 4) {
+        ESP_LOGE(TAG, "DIRECT row decoder needs 2 or 4 row addresses (panel has %u)", (unsigned int) num_rows);
+        return false;
+      }
+      if (config_.pins.a < 0 || config_.pins.b < 0 || (num_rows == 4 && (config_.pins.c < 0 || config_.pins.d < 0))) {
+        ESP_LOGE(TAG, "DIRECT row decoder needs one address pin per row (A-B for 2 rows, A-D for 4)");
+        return false;
+      }
+      break;
+    }
+    default:
+      ESP_LOGE(TAG, "Unknown row decoder: %d", (int) config_.row_decoder);
+      return false;
+  }
 
   if (config_.hub12.enabled) {
 #if !defined(CONFIG_IDF_TARGET_ESP32)
@@ -93,8 +147,8 @@ bool Hub75Driver::begin() {
     const uint32_t words = segment * (config_.layout_rows + 1U);
     if (config_.panel_width != 32 || config_.panel_height != 16 || config_.layout_rows > 2 ||
         config_.layout != Hub75PanelLayout::HORIZONTAL || config_.shift_driver != Hub75ShiftDriver::GENERIC ||
-        (config_.scan_wiring != Hub75ScanWiring::STANDARD_TWO_SCAN &&
-         config_.scan_wiring != Hub75ScanWiring::SCAN_1_4_16PX_HIGH) ||
+        config_.scan_wiring != Hub75ScanWiring::SCAN_1_4_16PX_FULL || config_.scan_segment_width != 0 ||
+        config_.scan_flags != Hub75ScanFlags::NONE ||
         config_.row_decoder != Hub75RowDecoder::BINARY || width > UINT16_MAX || words > UINT16_MAX ||
         static_cast<uint32_t>(config_.latch_blanking) + 1 >= segment / 2U ||
         config_.hub12.data < 0 || config_.hub12.latch[0] < 0 || config_.pins.a < 0 || config_.pins.b < 0 ||
@@ -266,4 +320,4 @@ uint16_t Hub75Driver::get_height() const {
   return RotationTransform::get_rotated_height(phys_w, phys_h, config_.rotation);
 }
 
-bool Hub75Driver::is_running() const { return running_; }
+bool Hub75Driver::is_running() const { return running_ && dma_ != nullptr && dma_->is_running(); }

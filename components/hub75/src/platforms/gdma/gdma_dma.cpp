@@ -71,7 +71,6 @@ enum HUB75WordBits : uint16_t {
 
 // Address field (not individual bits)
 constexpr int ADDR_SHIFT = 6;
-constexpr uint16_t ADDR_MASK = 0x1F;  // 5-bit address (0-31)
 constexpr uint16_t SM5368_CLK_MASK = 1u << (ADDR_SHIFT + 0);
 constexpr uint16_t SM5368_BK_MASK = 1u << (ADDR_SHIFT + 1);
 constexpr uint16_t SM5368_DATA_MASK = 1u << (ADDR_SHIFT + 2);
@@ -83,6 +82,12 @@ constexpr uint16_t RGB_MASK = RGB_UPPER_MASK | RGB_LOWER_MASK;  // 0x003F
 
 // Bit clear masks
 constexpr uint16_t OE_CLEAR_MASK = ~(1 << OE_BIT);
+
+// Largest PSRAM burst (bytes) that divides each bitplane: 64 for common panels. Keeps
+// descriptor starts and lengths aligned without forcing small bursts on every panel.
+static constexpr size_t psram_burst_size(uint16_t dma_width) {
+  return dma_width % 32 == 0 ? 64 : (dma_width % 16 == 0 ? 32 : 16);
+}
 
 GdmaDma::GdmaDma(const Hub75Config &config)
     : PlatformDma(config),
@@ -96,16 +101,15 @@ GdmaDma::GdmaDma(const Hub75Config &config)
       layout_cols_(config.layout_cols),
       virtual_width_(config.panel_width * config.layout_cols),
       virtual_height_(config.panel_height * config.layout_rows),
-      // Use helper function to compute DMA width (doubles for four-scan panels)
-      dma_width_(
-          get_effective_dma_width(config.scan_wiring, config.panel_width, config.layout_rows, config.layout_cols)),
-      scan_wiring_(config.scan_wiring),
+      // DMA width: panel_width * fold * layout_rows * layout_cols
+      dma_width_(get_effective_dma_width(config)),
+      scan_geometry_(resolve_scan_geometry(config)),
       layout_(config.layout),
-      needs_scan_remap_(config.scan_wiring != Hub75ScanWiring::STANDARD_TWO_SCAN),
+      needs_scan_remap_(scan_geometry_.fold != 1),
       needs_layout_remap_(config.layout != Hub75PanelLayout::HORIZONTAL),
       rotation_(config.rotation),
-      // Use helper function to compute num_rows (halves for four-scan panels)
-      num_rows_(get_effective_num_rows(config.scan_wiring, config.panel_height)),
+      // Row addresses: panel_height / (2 * fold)
+      num_rows_(get_effective_num_rows(config)),
       dma_buffers_{nullptr, nullptr},
       row_buffers_{nullptr, nullptr},
       descriptors_{nullptr, nullptr},
@@ -115,7 +119,7 @@ GdmaDma::GdmaDma(const Hub75Config &config)
       basis_brightness_(config.brightness),  // Use config value (default: 128)
       intensity_(1.0f) {
   // Zero-copy architecture: DMA buffers ARE the display memory
-  // Note: For four-scan panels, dma_width_ is doubled and num_rows_ is halved
+  // Note: For four- and eight-scan panels, dma_width_ is multiplied and num_rows_ divided by scan_geometry_.fold
   // to match the physical shift register layout
 }
 
@@ -174,19 +178,16 @@ bool GdmaDma::init() {
 
   ESP_LOGI(TAG, "GDMA strategy configured: owner_check=false, auto_update_desc=false");
 
-  // Use the largest PSRAM burst that divides each bitplane (64 bytes for common panels).
-  // Keep descriptor starts and lengths aligned without forcing small bursts on every panel.
-  const size_t psram_alignment = dma_width_ % 32 == 0 ? 64 : (dma_width_ % 16 == 0 ? 32 : 16);
-
   // Configure external access explicitly, including encrypted PSRAM on S3.
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 0)
-  gdma_transfer_config_t transfer_config = {.max_data_burst_size = HUB75_EXTERNAL_FRAMEBUFFERS ? psram_alignment : 32u,
-                                            .access_ext_mem = HUB75_EXTERNAL_FRAMEBUFFERS != 0};
+  gdma_transfer_config_t transfer_config = {
+      .max_data_burst_size = HUB75_EXTERNAL_FRAMEBUFFERS ? psram_burst_size(dma_width_) : 32u,
+      .access_ext_mem = HUB75_EXTERNAL_FRAMEBUFFERS != 0};
   err = gdma_config_transfer(dma_chan_, &transfer_config);
 #else
   gdma_transfer_ability_t ability = {
       .sram_trans_align = 32,
-      .psram_trans_align = psram_alignment,
+      .psram_trans_align = psram_burst_size(dma_width_),
   };
   err = gdma_set_transfer_ability(dma_chan_, &ability);
 #endif
@@ -213,9 +214,8 @@ bool GdmaDma::init() {
   ESP_LOGI(TAG, "GDMA EOF callback registered successfully");
   ESP_LOGI(TAG, "Panel config: %dx%d pixels, %dx%d layout, virtual: %dx%d", panel_width_, panel_height_, layout_cols_,
            layout_rows_, virtual_width_, virtual_height_);
-  ESP_LOGI(TAG, "DMA config: %dx%d (width x rows), four-scan: %s", dma_width_, num_rows_,
-           is_four_scan_wiring(scan_wiring_) ? "yes" : "no");
-  ESP_LOGI(TAG, "Row decoder: %s", config_.row_decoder == Hub75RowDecoder::SM5368 ? "SM5368" : "binary");
+  ESP_LOGI(TAG, "DMA config: %dx%d (width x rows), scan: %s", dma_width_, num_rows_, scan_type_name(scan_geometry_));
+  ESP_LOGI(TAG, "Row decoder: %s", row_decoder_name(config_.row_decoder));
 
   ESP_LOGI(TAG, "LCD_CAM + GDMA initialized successfully");
   ESP_LOGI(TAG, "Clock: %.2f MHz (requested %u MHz)", actual_clock_hz_ / 1000000.0f,
@@ -601,6 +601,28 @@ HUB75_IRAM void GdmaDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_
     return;
   }
 
+  // A whole frame: in the order of the buffers, from a map of the slots built once per geometry (the same words as
+  // the pixel loop below, gdma_frame_writer.h)
+  if (x == 0 && y == 0 && w == rotated_width && h == rotated_height) {
+    if (!frame_writer_.knows(rotation_, w, h, bit_depth_)) {
+      frame_writer_.build(rotation_, w, h, num_rows_, dma_width_, bit_depth_, [&](uint16_t px, uint16_t py) {
+        return transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_, scan_geometry_,
+                                    panel_width_, panel_height_, layout_rows_, layout_cols_, virtual_width_,
+                                    virtual_height_, dma_width_, num_rows_);
+      });
+    }
+    if (frame_writer_.serves(rotation_, w, h, bit_depth_)) {
+      frame_writer_.write(target_buffers, buffer, format, color_order, big_endian, lut_);
+      if (!config_.double_buffer) {
+        flush_cache_to_dma(active_idx_);
+      }
+      return;
+    }
+  }
+
+  // Source rows stay buffer-width apart however the draw is clipped
+  const uint16_t source_width = w;
+
   // Clip to display bounds
   if (x + w > rotated_width) [[unlikely]] {
     w = rotated_width - x;
@@ -613,6 +635,8 @@ HUB75_IRAM void GdmaDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_
   const size_t pixel_stride = (format == Hub75PixelFormat::RGB888)   ? 3
                               : (format == Hub75PixelFormat::RGB565) ? 2
                                                                      : /* RGB888_32 */ 4;
+
+  const size_t source_row_skip = static_cast<size_t>(source_width - w) * pixel_stride;
 
   // Check if we can use identity fast path (no coordinate transforms needed)
   const bool identity_transform = (rotation_ == Hub75Rotation::ROTATE_0) && !needs_layout_remap_ && !needs_scan_remap_;
@@ -644,7 +668,7 @@ HUB75_IRAM void GdmaDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_
       } else {
         // Full coordinate transformation pipeline
         auto transformed = transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_,
-                                                scan_wiring_, panel_width_, panel_height_, layout_rows_, layout_cols_,
+                                                scan_geometry_, panel_width_, panel_height_, layout_rows_, layout_cols_,
                                                 virtual_width_, virtual_height_, dma_width_, num_rows_);
         px = transformed.x;
         row = transformed.row;
@@ -689,6 +713,7 @@ HUB75_IRAM void GdmaDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_
       HUB75_PROFILE_STAGE(PROFILE_BITPLANE);
       HUB75_PROFILE_PIXEL();
     }
+    pixel_ptr += source_row_skip;
   }
   if (!config_.double_buffer) {
     flush_cache_to_dma(active_idx_);
@@ -785,7 +810,7 @@ HUB75_IRAM void GdmaDma::fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, ui
       } else {
         // Full coordinate transformation pipeline
         auto transformed = transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_,
-                                                scan_wiring_, panel_width_, panel_height_, layout_rows_, layout_cols_,
+                                                scan_geometry_, panel_width_, panel_height_, layout_rows_, layout_cols_,
                                                 virtual_width_, virtual_height_, dma_width_, num_rows_);
         px = transformed.x;
         row = transformed.row;
@@ -898,7 +923,7 @@ void GdmaDma::initialize_buffer_internal(RowBitPlaneBuffer *buffers) {
   }
 
   for (int row = 0; row < num_rows_; row++) {
-    const uint16_t row_addr = row & ADDR_MASK;
+    const uint16_t row_addr = row_address_bits(config_.row_decoder, row, num_rows_);
     const bool is_sm5368 = config_.row_decoder == Hub75RowDecoder::SM5368;
 
     for (int bit = 0; bit < bit_depth_; bit++) {
@@ -929,7 +954,7 @@ void GdmaDma::initialize_buffer_internal(RowBitPlaneBuffer *buffers) {
       if (!is_sm5368) {
         if (bit == 0) {
           // LSB bit plane uses previous row (wraps row 0 to last row)
-          addr_for_buffer = ((row == 0 ? num_rows_ : row) - 1) & ADDR_MASK;
+          addr_for_buffer = row_address_bits(config_.row_decoder, (row == 0 ? num_rows_ : row) - 1, num_rows_);
           ESP_LOGD(TAG, "Row %d Bit 0: Using previous row address 0x%02X (current: 0x%02X)", row, addr_for_buffer,
                    row_addr);
         } else {

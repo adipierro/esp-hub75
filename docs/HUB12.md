@@ -7,6 +7,11 @@ The original ESP32 I2S backend supports 32×16 monochrome P10 modules with
 panels. Other ESP32 targets reject HUB12 mode. Existing HUB75 configurations are
 unchanged.
 
+Leave `scan_wiring` at its default or select `SCAN_1_4_16PX_FULL`. HUB12
+uses four row addresses (A and B), so `scan_rate` must be 0 (automatic) or 4.
+Leave `scan_segment_width` and `scan_flags` at their defaults. HUB12 has a
+fixed shift order and rejects custom HUB75 segment mapping.
+
 Connect one or two horizontal rows of panels. Within each row, daisy-chain the
 data output into the next panel's data input. Connect the same data, CLK, A, B,
 and OE signals to the first panel of each row, and use a separate latch signal

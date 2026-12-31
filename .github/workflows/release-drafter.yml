@@ -21,7 +21,7 @@ jobs:
     environment: release-drafter
     runs-on: ubuntu-latest
     steps:
-      - uses: release-drafter/release-drafter@978bb0b30c5ee8cdd332ced253758157150d43f0 # v7.10.0
+      - uses: release-drafter/release-drafter@219950ee989b0cc9e6515de35a006bb6686309b7 # v8.0.0
         id: drafter
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -29,14 +29,22 @@ jobs:
           ref: ${{ github.ref }}
           ssh-key: ${{ secrets.DEPLOY_KEY }}
 
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false
 
       - name: Bump version
         env:
           VERSION: ${{ steps.drafter.outputs.resolved_version }}
+        # Runs only when the resolved version is higher than library.json's, so a
+        # manual bump ahead of the draft is never rolled back.
         run: |
+          current=$(jq -r .version library.json)
+          if [ "$current" = "$VERSION" ] \
+             || [ "$(printf '%s\n%s\n' "$current" "$VERSION" | sort -V | tail -n1)" = "$current" ]; then
+            echo "library.json is at $current; resolved $VERSION is not higher, not bumping."
+            exit 0
+          fi
           jq --arg v "$VERSION" '.version = $v' library.json > library.json.tmp
           mv library.json.tmp library.json
           uv version --no-sync "$VERSION"

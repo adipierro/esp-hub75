@@ -35,6 +35,7 @@
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
 #include <driver/i2s_std.h>
 #include <soc/i2s_reg.h>
+#include <hal/i2s_ll.h>
 #else
 #include <soc/i2s_periph.h>
 #endif
@@ -91,7 +92,9 @@ enum HUB75WordBits : uint16_t {
 
 // Address field (not individual bits)
 constexpr int ADDR_SHIFT = 6;
-constexpr uint16_t ADDR_MASK = 0x1F;  // 5-bit address (0-31)
+constexpr uint16_t SM5368_CLK_MASK = 1u << (ADDR_SHIFT + 0);
+constexpr uint16_t SM5368_BK_MASK = 1u << (ADDR_SHIFT + 1);
+constexpr uint16_t SM5368_DATA_MASK = 1u << (ADDR_SHIFT + 2);
 
 // Combined RGB masks
 constexpr uint16_t RGB_UPPER_MASK = (1 << R1_BIT) | (1 << G1_BIT) | (1 << B1_BIT);
@@ -133,17 +136,15 @@ I2sDma::I2sDma(const Hub75Config &config)
       layout_cols_(config.layout_cols),
       virtual_width_(config.panel_width * config.layout_cols),
       virtual_height_(config.panel_height * config.layout_rows),
-      // Use helper function to compute DMA width (doubles for four-scan panels)
       dma_width_(config.hub12.enabled ? hub12_segment_words(config.layout_cols) * (config.layout_rows + 1U)
-                                     : get_effective_dma_width(config.scan_wiring, config.panel_width, config.layout_rows,
-                                                               config.layout_cols)),
-      scan_wiring_(config.scan_wiring),
+                                     : get_effective_dma_width(config)),
+      scan_geometry_(resolve_scan_geometry(config)),
       layout_(config.layout),
-      needs_scan_remap_(config.scan_wiring != Hub75ScanWiring::STANDARD_TWO_SCAN),
+      needs_scan_remap_(scan_geometry_.fold != 1),
       needs_layout_remap_(config.layout != Hub75PanelLayout::HORIZONTAL),
       rotation_(config.rotation),
-      // Use helper function to compute num_rows (halves for four-scan panels)
-      num_rows_(config.hub12.enabled ? 4 : get_effective_num_rows(config.scan_wiring, config.panel_height)),
+      // Row addresses: panel_height / (2 * fold)
+      num_rows_(get_effective_num_rows(config)),
       dma_buffers_{nullptr, nullptr},
       row_buffers_{nullptr, nullptr},
       descriptors_{nullptr, nullptr},
@@ -153,7 +154,7 @@ I2sDma::I2sDma(const Hub75Config &config)
       basis_brightness_(config.brightness),
       intensity_(1.0f) {
   // Zero-copy architecture: DMA buffers ARE the display memory
-  // Note: For four-scan panels, dma_width_ is doubled and num_rows_ is halved
+  // Note: For four- and eight-scan panels, dma_width_ is multiplied and num_rows_ divided by scan_geometry_.fold
   // to match the physical shift register layout
 }
 
@@ -164,6 +165,16 @@ I2sDma::~I2sDma() { I2sDma::shutdown(); }
 // ============================================================================
 
 bool I2sDma::init() {
+  // Each HUB75 bitplane uses one descriptor, whose length and size fields are 12 bits
+  // (4092 keeps the length word-aligned, matching ESP-IDF's LLDESC_MAX_NUM_PER_DESC).
+  // Check before touching the peripheral so a rejected config leaves nothing enabled.
+  static constexpr size_t MAX_DESCRIPTOR_BYTES = 4096 - 4;
+  if (!config_.hub12.enabled && static_cast<size_t>(dma_width_) * sizeof(uint16_t) > MAX_DESCRIPTOR_BYTES) {
+    ESP_LOGE(TAG, "DMA width %u exceeds the single-descriptor bitplane limit (%u pixels)", (unsigned int) dma_width_,
+             (unsigned int) (MAX_DESCRIPTOR_BYTES / sizeof(uint16_t)));
+    return false;
+  }
+
   if (config_.hub12.enabled) {
     if (!hub12_mutex) hub12_mutex = xSemaphoreCreateRecursiveMutex();
     if (!hub12_mutex) { ESP_LOGE(TAG, "Failed to allocate HUB12 lock"); return false; }
@@ -184,11 +195,7 @@ bool I2sDma::init() {
            config_.pins.r2, config_.pins.g2, config_.pins.b2);
   ESP_LOGI(TAG, "Pin config: A=%d B=%d C=%d D=%d E=%d LAT=%d OE=%d CLK=%d", config_.pins.a, config_.pins.b,
            config_.pins.c, config_.pins.d, config_.pins.e, config_.pins.lat, config_.pins.oe, config_.pins.clk);
-
-  if (config_.row_decoder != Hub75RowDecoder::BINARY) {
-    ESP_LOGE(TAG, "Row decoder mode is not supported on I2S backend yet");
-    return false;
-  }
+  ESP_LOGI(TAG, "Row decoder: %s", row_decoder_name(config_.row_decoder));
 
   // Get I2S device
 #if defined(CONFIG_IDF_TARGET_ESP32S2)
@@ -197,7 +204,7 @@ bool I2sDma::init() {
   i2s_dev_ = (ESP32_I2S_DEVICE == 0) ? &I2S0 : &I2S1;
 #endif
 
-  // Reset and enable I2S peripheral (IDF < 6.0 only - auto-managed in 6.0+)
+  // Reset and enable I2S peripheral
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
   if (ESP32_I2S_DEVICE == 0) {
     periph_module_reset(PERIPH_I2S0_MODULE);
@@ -207,6 +214,11 @@ bool I2sDma::init() {
     periph_module_reset(PERIPH_I2S1_MODULE);
     periph_module_enable(PERIPH_I2S1_MODULE);
 #endif
+  }
+#else
+  PERIPH_RCC_ATOMIC() {
+    i2s_ll_enable_bus_clock(ESP32_I2S_DEVICE, true);
+    i2s_ll_reset_register(ESP32_I2S_DEVICE);
   }
 #endif
 
@@ -287,8 +299,7 @@ bool I2sDma::init() {
 
   ESP_LOGI(TAG, "Panel config: %dx%d pixels, %dx%d layout, virtual: %dx%d", panel_width_, panel_height_, layout_cols_,
            layout_rows_, virtual_width_, virtual_height_);
-  ESP_LOGI(TAG, "DMA config: %dx%d (width x rows), four-scan: %s", dma_width_, num_rows_,
-           is_four_scan_wiring(scan_wiring_) ? "yes" : "no");
+  ESP_LOGI(TAG, "DMA config: %dx%d (width x rows), scan: %s", dma_width_, num_rows_, scan_type_name(scan_geometry_));
 
   ESP_LOGI(TAG, "I2S LCD mode initialized successfully, setting up DMA buffers...");
 
@@ -719,7 +730,7 @@ void I2sDma::shutdown() {
 
   descriptor_count_ = 0;
 
-  // Disable I2S peripheral (IDF < 6.0 only - auto-managed in 6.0+)
+  // Disable I2S peripheral
   if (i2s_dev_) {
 #if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 0, 0)
     if (ESP32_I2S_DEVICE == 0) {
@@ -729,6 +740,8 @@ void I2sDma::shutdown() {
       periph_module_disable(PERIPH_I2S1_MODULE);
 #endif
     }
+#else
+    PERIPH_RCC_ATOMIC() { i2s_ll_enable_bus_clock(ESP32_I2S_DEVICE, false); }
 #endif
     i2s_dev_ = nullptr;
   }
@@ -861,7 +874,8 @@ void I2sDma::initialize_buffer_internal(RowBitPlaneBuffer *buffers) {
 
   for (int row = 0; row < num_rows_; row++) {
     // Calculate row address (ABCDE bits)
-    uint16_t row_addr = row & ADDR_MASK;
+    const uint16_t row_addr = row_address_bits(config_.row_decoder, row, num_rows_);
+    const bool is_sm5368 = config_.row_decoder == Hub75RowDecoder::SM5368;
 
     for (int bit = 0; bit < bit_depth_; bit++) {
       // Get pointer to this bit plane's buffer
@@ -893,7 +907,7 @@ void I2sDma::initialize_buffer_internal(RowBitPlaneBuffer *buffers) {
       uint16_t addr_for_buffer;
       if (bit == 0) {
         // LSB bit plane uses previous row (wraps row 0 to last row)
-        addr_for_buffer = ((row == 0 ? num_rows_ : row) - 1) & ADDR_MASK;
+        addr_for_buffer = row_address_bits(config_.row_decoder, (row == 0 ? num_rows_ : row) - 1, num_rows_);
       } else {
         // All other bit planes use current row
         addr_for_buffer = row_addr;
@@ -902,6 +916,15 @@ void I2sDma::initialize_buffer_internal(RowBitPlaneBuffer *buffers) {
       // Fill all pixels with control bits (RGB=0, row address, OE=HIGH)
       for (uint16_t x = 0; x < dma_width_; x++) {
         buf[fifo_adjust_x(x)] = (addr_for_buffer << ADDR_SHIFT) | (1 << OE_BIT);
+      }
+
+      // SM5368 panels use shift-style row selection instead of binary ABCDE address lines.
+      // Encode the row pulse at the tail of bit-plane 0 so the panel advances row selection
+      // during the LAT settling window while leaving other bit planes unchanged.
+      if (is_sm5368 && bit == 0 && dma_width_ >= 2) {
+        const uint16_t row_data = (row == 0) ? SM5368_DATA_MASK : 0;
+        buf[fifo_adjust_x(dma_width_ - 2)] |= row_data | SM5368_BK_MASK;
+        buf[fifo_adjust_x(dma_width_ - 1)] |= row_data | SM5368_BK_MASK | SM5368_CLK_MASK;
       }
 
       // Set LAT bit on last pixel
@@ -1184,11 +1207,9 @@ bool I2sDma::build_descriptor_chain() {
   if (config_.hub12.enabled) {
     const size_t segment_bytes = hub12_segment_words(layout_cols_) * 2;
     descriptor_count_ *= (segment_bytes * layout_rows_ + 4091) / 4092 + (segment_bytes + 4091) / 4092;
-  } else {
-    descriptor_count_ *= (static_cast<size_t>(dma_width_) * 2 + 4091) / 4092;
   }
 
-  // Invariant: num_rows_ is always > 0 (set from panel_height / 2 in constructor)
+  // Invariant: num_rows_ is always > 0 (resolve_scan_geometry rejects 0; checked in begin())
   assert(num_rows_ > 0 && "num_rows_ must be positive");
   size_t descriptors_per_row = descriptor_count_ / num_rows_;
   size_t total_descriptor_bytes = sizeof(lldesc_t) * descriptor_count_;
@@ -1294,6 +1315,9 @@ HUB75_IRAM void I2sDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_t
     return;
   }
 
+  // Source rows stay buffer-width apart however the draw is clipped
+  const uint16_t source_width = w;
+
   // Clip to display bounds
   if (x + w > rotated_width) [[unlikely]] {
     w = rotated_width - x;
@@ -1306,6 +1330,8 @@ HUB75_IRAM void I2sDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_t
   const size_t pixel_stride = (format == Hub75PixelFormat::RGB888)   ? 3
                               : (format == Hub75PixelFormat::RGB565) ? 2
                                                                      : /* RGB888_32 */ 4;
+
+  const size_t source_row_skip = static_cast<size_t>(source_width - w) * pixel_stride;
 
   // Check if we can use identity fast path (no coordinate transforms needed)
   const bool identity_transform = (rotation_ == Hub75Rotation::ROTATE_0) && !needs_layout_remap_ && !needs_scan_remap_;
@@ -1338,7 +1364,7 @@ HUB75_IRAM void I2sDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_t
       } else {
         // Full coordinate transformation pipeline
         auto transformed = transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_,
-                                                scan_wiring_, panel_width_, panel_height_, layout_rows_, layout_cols_,
+                                                scan_geometry_, panel_width_, panel_height_, layout_rows_, layout_cols_,
                                                 virtual_width_, virtual_height_, dma_width_, num_rows_);
         px = fifo_adjust_x(transformed.x);
         row = transformed.row;
@@ -1383,6 +1409,7 @@ HUB75_IRAM void I2sDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint16_t
       HUB75_PROFILE_STAGE(PROFILE_BITPLANE);
       HUB75_PROFILE_PIXEL();
     }
+    pixel_ptr += source_row_skip;
   }
 }
 
@@ -1494,7 +1521,7 @@ HUB75_IRAM void I2sDma::fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uin
       } else {
         // Full coordinate transformation pipeline
         auto transformed = transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_,
-                                                scan_wiring_, panel_width_, panel_height_, layout_rows_, layout_cols_,
+                                                scan_geometry_, panel_width_, panel_height_, layout_rows_, layout_cols_,
                                                 virtual_width_, virtual_height_, dma_width_, num_rows_);
         px = fifo_adjust_x(transformed.x);
         row = transformed.row;

@@ -24,32 +24,6 @@ Or: **HUB75 Display Configuration** (panel/pin configuration)
 - **Memory impact**: Doubles framebuffer memory (e.g., 64×64 = +16 KB)
 - **Use when**: Frequent full-screen updates or complex animations
 
-### HUB75_TEMPORAL_DITHER (Not Yet Implemented)
-- **Type**: bool
-- **Default**: No
-- **Description**: Planned feature - currently has no effect
-- **Status**: Not yet implemented
-
-### HUB75_IRAM_OPTIMIZATION
-- **Type**: bool
-- **Default**: Yes
-- **Description**: Places pixel functions in IRAM
-- **Memory impact**: ~2-4 KB IRAM
-- **Recommendation**: Keep enabled unless IRAM critically constrained
-
-### HUB75_DEBUG_TIMING
-- **Type**: bool
-- **Default**: No
-- **Description**: Enables timing analysis logs (BCM calculations, refresh rate)
-- **Use when**: Debugging performance or refresh rate issues
-
-### HUB75_DEBUG_DESCRIPTORS
-- **Type**: bool
-- **Default**: No
-- **Depends on**: HUB75_DEBUG_TIMING
-- **Description**: Dumps full DMA descriptor chain at init (very verbose)
-- **Use when**: Debugging DMA-related issues
-
 ---
 
 ## Display Configuration
@@ -105,19 +79,33 @@ Choose which example to build in main/:
 - **Default**: 64
 - **Description**: Height of **single panel** in pixels
 - **Common values**: 16, 32, 64
-- **Note**: Determines required scan pattern
+- **Note**: The scan rate is derived from the height and `HUB75_SCAN_WIRING` (height / 2 for standard panels, height / 4 for four-scan wirings), unless `HUB75_SCAN_RATE` is set
 
 ### HUB75_SCAN_WIRING
 - **Type**: choice
 - **Default**: STANDARD
 - **Options**:
   - `WIRING_STANDARD` - Most panels (95%), num_rows = height / 2
-  - `WIRING_SCAN_1_4_16PX` - 1/4 scan, 16px high panels
-  - `WIRING_SCAN_1_8_32PX` - 1/8 scan, 32px high panels (e.g., 64x32), num_rows = height / 4
-  - `WIRING_SCAN_1_8_40PX` - 1/8 scan, 40px high panels
-  - `WIRING_SCAN_1_8_64PX` - 1/8 scan, 64px high panels
+  - `WIRING_SCAN_1_4_16PX_FULL` - 1/4 scan, 16px high panels
+  - `WIRING_SCAN_1_8_32PX_INTERLEAVED` - 1/8 scan, 32px high panels with 16-pixel interleaved segments (e.g., 64x32), num_rows = height / 4
+  - `WIRING_SCAN_1_8_32PX_FULL` - 1/8 scan, 32px high panels with full-width segments (e.g., P4-1921-64x32-8S)
+  - `WIRING_SCAN_1_10_40PX_FULL` - 1/10 scan, 40px high panels
+  - `WIRING_SCAN_1_16_64PX_BITSWAP` - 1/16 scan, 64px high panels
 - **Use when**: Display shows scrambled output with correct pins
-- **Note**: 1/4 and 1/8 scan wiring automatically adjusts DMA buffer dimensions (doubled width, halved row count)
+- **Note**: Four-scan wirings automatically adjust DMA buffer dimensions (doubled width, halved row count)
+
+### Custom Scan Mapping
+For four-scan and eight-scan panels that no `HUB75_SCAN_WIRING` preset covers. See
+[Scrambled / Garbled Display](TROUBLESHOOTING.md#scrambled--garbled-display) for a tuning procedure.
+
+- `HUB75_SCAN_RATE` (int, 0-32, default 0): row addresses from the PCB marking (`8S` = 8).
+  0 = from `HUB75_SCAN_WIRING`. With the Standard wiring, set panel height / 4 (four-scan)
+  or panel height / 8 (eight-scan).
+- `HUB75_SCAN_SEGMENT_WIDTH` (int, 0-128, default 0): segment width in pixels; must divide the panel width.
+- `HUB75_SCAN_REVERSE_SLOTS`, `HUB75_SCAN_ALTERNATE_SEGMENTS`, `HUB75_SCAN_REVERSE_EVEN_SLOTS`,
+  `HUB75_SCAN_REVERSE_ODD_SLOTS`, `HUB75_SCAN_REVERSE_BLOCK_ROWS` (bool): map to `Hub75ScanFlags`.
+
+The segment width and flags are only shown when a scan rate or a non-standard wiring is set.
 
 ### HUB75_SHIFT_DRIVER
 - **Type**: choice
@@ -294,7 +282,7 @@ All panels mounted upright, cables snake back:
 - **HUB75_PIN_D** - Address line D
 - **HUB75_PIN_E** - Address line E (MSB, -1 if unused)
 
-**E Pin**: Required for 64-row panels (1/32 scan). Set to -1 for 16/32-row panels.
+**E Pin**: Required when the panel has more than 16 row addresses, e.g. 64-row (1/32 scan) or 40-row (1/20 scan) standard panels. Set to -1 for 16/32-row standard panels.
 
 ### Control Signals
 - **HUB75_PIN_LAT** - Latch (transfers shift register → output)

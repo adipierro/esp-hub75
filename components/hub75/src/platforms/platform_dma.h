@@ -23,6 +23,39 @@
 namespace hub75 {
 
 /**
+ * @brief Row address line values (A=bit 0 ... E=bit 4) that select a row
+ *
+ * BINARY: the row number. DIRECT: every line high except the selected row's
+ * (A/B for 2-row panels, A-D for 4-row panels). SM5368 does not hold a static
+ * address; backends emit its row-select pulses separately.
+ */
+HUB75_CONST inline constexpr uint16_t row_address_bits(Hub75RowDecoder decoder, uint16_t row, uint16_t num_rows) {
+  switch (decoder) {
+    case Hub75RowDecoder::DIRECT: {
+      const uint16_t lines = (num_rows == 2) ? 0x3 : 0xF;
+      return lines & ~(1u << row);
+    }
+    case Hub75RowDecoder::SM5368:
+      return 0;
+    case Hub75RowDecoder::BINARY:
+    default:
+      return row & 0x1F;
+  }
+}
+
+HUB75_CONST inline constexpr const char *row_decoder_name(Hub75RowDecoder decoder) {
+  switch (decoder) {
+    case Hub75RowDecoder::SM5368:
+      return "SM5368";
+    case Hub75RowDecoder::DIRECT:
+      return "direct";
+    case Hub75RowDecoder::BINARY:
+    default:
+      return "binary";
+  }
+}
+
+/**
  * @brief Platform-agnostic DMA interface
  *
  * Each platform (ESP32, ESP32-S3, etc.) implements this interface
@@ -118,7 +151,7 @@ class PlatformDma {
    * @param needs_layout_remap Whether layout remapping is needed
    * @param needs_scan_remap Whether scan pattern remapping is needed
    * @param layout Panel layout type
-   * @param scan_wiring Scan wiring pattern
+   * @param scan_geometry Resolved scan geometry (see resolve_scan_geometry)
    * @param panel_width Single panel width
    * @param panel_height Single panel height
    * @param layout_rows Number of panel rows (layout_rows)
@@ -126,12 +159,12 @@ class PlatformDma {
    * @param phys_width Physical (unrotated) display width
    * @param phys_height Physical (unrotated) display height
    * @param dma_width DMA buffer width
-   * @param num_rows Number of row pairs (panel_height / 2)
+   * @param num_rows Number of row addresses (panel_height / (2 * scan fold))
    * @return Transformed coordinates with row index and half indicator
    */
   __attribute__((always_inline)) static inline TransformedCoords transform_coordinate(
       uint16_t px, uint16_t py, Hub75Rotation rotation, bool needs_layout_remap, bool needs_scan_remap,
-      Hub75PanelLayout layout, Hub75ScanWiring scan_wiring, uint16_t panel_width, uint16_t panel_height,
+      Hub75PanelLayout layout, const ScanGeometry &scan_geometry, uint16_t panel_width, uint16_t panel_height,
       uint16_t layout_rows, uint16_t layout_cols, uint16_t phys_width, uint16_t phys_height, uint16_t dma_width,
       uint16_t num_rows) {
     Coords c = {.x = px, .y = py};
@@ -147,9 +180,8 @@ class PlatformDma {
     }
 
     // Step 3: Scan pattern remapping (if non-standard panel)
-    // Pass panel_height to enable correct segment size calculation for four-scan panels
     if (needs_scan_remap) {
-      c = ScanPatternRemap::remap(c, scan_wiring, panel_width, panel_height);
+      c = ScanPatternRemap::remap(c, scan_geometry);
     }
 
     return {.x = c.x, .y = c.y, .row = static_cast<uint16_t>(c.y % num_rows), .is_lower = (c.y >= num_rows)};
@@ -195,6 +227,14 @@ class PlatformDma {
    * @param intensity Intensity multiplier (0.0-1.0, where 1.0 is maximum)
    */
   virtual void set_intensity(float intensity) = 0;
+
+  /**
+   * @brief Whether output is still being refreshed
+   *
+   * Looping backends keep refreshing once started. A streaming backend can
+   * stop on its own (e.g. a failed submission) and overrides this.
+   */
+  virtual bool is_running() const { return true; }
 
   /**
    * @brief Set display rotation (runtime update)

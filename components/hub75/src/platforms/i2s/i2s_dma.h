@@ -69,7 +69,7 @@ class I2sDma : public PlatformDma {
   /**
    * @brief Resolve clock speed to achievable frequency (I2S constraints)
    *
-   * ESP32 and ESP32-S2: max 20 MHz (160 MHz / 2 / 4).
+   * ESP32 and ESP32-S2: max 20 MHz (160 MHz / 2 / 4)
    */
   HUB75_CONST uint32_t resolve_actual_clock_speed(Hub75ClockSpeed clock_speed) const;
 
@@ -146,10 +146,10 @@ class I2sDma : public PlatformDma {
   const uint16_t layout_cols_;
   const uint16_t virtual_width_;   // Visual display width: panel_width * layout_cols
   const uint16_t virtual_height_;  // Visual display height: panel_height * layout_rows
-  const uint16_t dma_width_;       // DMA buffer width: panel_width * layout_rows * layout_cols (row-major chaining)
+  const uint16_t dma_width_;       // DMA buffer width: panel_width * scan fold * layout_rows * layout_cols
 
   // Coordinate transformation (immutable, cached from config)
-  const Hub75ScanWiring scan_wiring_;
+  const ScanGeometry scan_geometry_;
   const Hub75PanelLayout layout_;
 
   // Optimization flags (immutable, for branch prediction)
@@ -159,7 +159,7 @@ class I2sDma : public PlatformDma {
   // Display rotation (mutable, can change at runtime)
   Hub75Rotation rotation_;
 
-  const uint16_t num_rows_;  // Computed: panel_height / 2
+  const uint16_t num_rows_;  // Computed: panel_height / (2 * scan fold)
 
   // Double buffering: Array + index architecture
   // [0] = buffer A (always allocated), [1] = buffer B (nullptr if single-buffer mode)

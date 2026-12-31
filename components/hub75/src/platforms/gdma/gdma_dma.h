@@ -13,6 +13,7 @@
 #include "hub75_config.h"
 #include "hub75_internal.h"  // For Hub75FramebufferFormat
 #include "../platform_dma.h"
+#include "gdma_frame_writer.h"
 #include <cstddef>
 #include <variant>
 #include <esp_private/gdma.h>
@@ -146,10 +147,10 @@ class GdmaDma : public PlatformDma {
   const uint16_t layout_cols_;
   const uint16_t virtual_width_;   // Visual display width: panel_width * layout_cols
   const uint16_t virtual_height_;  // Visual display height: panel_height * layout_rows
-  const uint16_t dma_width_;       // DMA buffer width: panel_width * layout_rows * layout_cols (row-major chaining)
+  const uint16_t dma_width_;       // DMA buffer width: panel_width * scan fold * layout_rows * layout_cols
 
   // Coordinate transformation (immutable, cached from config)
-  const Hub75ScanWiring scan_wiring_;
+  const ScanGeometry scan_geometry_;
   const Hub75PanelLayout layout_;
 
   // Optimization flags (immutable, for branch prediction)
@@ -159,12 +160,13 @@ class GdmaDma : public PlatformDma {
   // Display rotation (mutable, can change at runtime)
   Hub75Rotation rotation_;
 
-  const uint16_t num_rows_;  // Computed: panel_height / 2
+  const uint16_t num_rows_;  // Computed: panel_height / (2 * scan fold)
 
   // Double buffering: Array + index architecture
   // [0] = buffer A (always allocated), [1] = buffer B (nullptr if single-buffer mode)
   uint8_t *dma_buffers_[2];            // Raw buffer allocations (single calloc per buffer)
   RowBitPlaneBuffer *row_buffers_[2];  // Metadata arrays pointing into dma_buffers_
+  GdmaFrameWriter frame_writer_;       // Whole frames, in the order of the buffers (gdma_frame_writer.h)
   dma_descriptor_t *descriptors_[2];   // Descriptor chains (one per buffer)
 
   int front_idx_;   // DMA displays buffers[front_idx_]

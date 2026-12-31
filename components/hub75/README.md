@@ -4,11 +4,11 @@ Complete API documentation and configuration reference for the HUB75 DMA driver 
 
 ESP-IDF component for driving HUB75 RGB LED matrix panels via DMA. Supports ESP32, ESP32-S2, ESP32-S3, ESP32-C6, and ESP32-P4.
 
-**Requires ESP-IDF 4.4.8+** (ESP32-C6/P4 require 5.1+). Tested with 4.4.8, 5.5.2, and 6.0.
+**Requires ESP-IDF 4.4.8+** (ESP32-C6/P4 require 5.5+). Tested with 4.4.8, 5.5.5, and 6.1.1.
 
 ## Key Features
 
-- Static circular DMA refresh (no CPU intervention after initialization)
+- Static circular DMA refresh on ESP32/S2/S3/P4; compact-framebuffer streaming on C6
 - Multi-platform support: GDMA (S3), I2S (ESP32/S2), PARLIO (P4/C6)
 - CIE 1931 gamma correction with native bit-depth LUTs (4-12 bit)
 - Multi-panel layouts with serpentine and zigzag chaining
@@ -24,8 +24,8 @@ ESP-IDF component for driving HUB75 RGB LED matrix panels via DMA. Supports ESP3
 
 ```yaml
 dependencies:
-  hub75:
-    version: "^1.0.0"
+  esphome/esp-hub75:
+    version: "^0.4.0"
 ```
 
 Browse versions on the [ESP Component Registry](https://components.espressif.com/components/esphome/esp-hub75).
@@ -62,7 +62,7 @@ cp -r /path/to/esp-hub75/components/hub75 my_project/components/
 ```cpp
 #include "hub75.h"
 
-void app_main() {
+extern "C" void app_main() {
     // Configure for your panel
     Hub75Config config{};
     config.panel_width = 64;
@@ -70,6 +70,8 @@ void app_main() {
     config.scan_wiring = Hub75ScanWiring::STANDARD_TWO_SCAN;  // Most panels
     config.shift_driver = Hub75ShiftDriver::FM6126A;          // Or GENERIC
     config.row_decoder = Hub75RowDecoder::BINARY;             // Default row addressing
+    // For four- and eight-scan panels (e.g. 1/4 or 1/8 scan) no scan_wiring preset covers, see scan_rate,
+    // scan_segment_width and scan_flags in docs/TROUBLESHOOTING.md
 
     // Set GPIO pins
     config.pins.r1 = 25;
@@ -82,14 +84,16 @@ void app_main() {
     config.pins.b = 19;
     config.pins.c = 5;
     config.pins.d = 17;
-    config.pins.e = -1;
+    config.pins.e = 18;  // Needed when the panel has more than 16 row addresses (e.g. 64 rows); -1 otherwise
     config.pins.lat = 4;
     config.pins.oe = 15;
     config.pins.clk = 16;
 
     // Create and start driver
-    Hub75Driver driver(config);
-    driver.begin();  // Starts continuous refresh
+    static Hub75Driver driver(config);
+    if (!driver.begin()) {  // Starts continuous refresh; fails (and logs why) on an invalid config
+        return;
+    }
 
     // Draw pixels - changes appear automatically!
     driver.set_pixel(10, 10, 255, 0, 0);  // Red
@@ -118,8 +122,7 @@ void app_main() {
 **Row Decoder Modes:**
 - `Hub75RowDecoder::BINARY` - Standard HUB75 row addressing using A/B/C/D/E as a binary row number
 - `Hub75RowDecoder::SM5368` - SM5368-style row selection using A=row clock, B=BK, C=row data
-
-`SM5368` is currently implemented on the ESP32-S3 GDMA backend only.
+- `Hub75RowDecoder::DIRECT` - One active-low line per row (A/B for 2 row addresses, A-D for 4), for panels with direct row drivers
 
 ### Drawing
 
@@ -176,7 +179,7 @@ Gamma correction mode is **compile-time only** (configured via menuconfig):
 
 Configure via:
 - `idf.py menuconfig` → HUB75 → Color → Gamma Correction Mode
-- Or CMake: `target_compile_definitions(app PRIVATE HUB75_GAMMA_MODE=1)`
+- Or, without menuconfig (e.g. PlatformIO), a global define: `build_flags = -DHUB75_GAMMA_MODE=1`
 
 **Dual-Mode Brightness System:**
 - **Basis brightness** (0-255): Adjusts hardware OE (output enable) timing in DMA buffers
@@ -203,7 +206,7 @@ config.panel_height = 64;
 config.shift_driver = Hub75ShiftDriver::FM6126A;  // Try this if GENERIC doesn't work
 ```
 
-**SM5368 row decoder panel (ESP32-S3 GDMA):**
+**SM5368 row decoder panel:**
 ```cpp
 Hub75Config config{};
 config.panel_width = 64;
@@ -266,7 +269,7 @@ Supports ESP32, ESP32-S2, ESP32-S3, and ESP32-P4 with platform-specific optimiza
 - **ESP32/ESP32-S2** (I2S): ~57 KB SRAM, proven stability
 - **ESP32-S3** (GDMA): ~57 KB SRAM, faster clock (40 MHz), ghosting fix
 - **ESP32-P4** (PARLIO): ~284 KB PSRAM + ~16 KB SRAM, frees internal memory for apps
-- **ESP32-C6** (PARLIO): Planned, same as P4 but no clock gating
+- **ESP32-C6** (PARLIO streaming): Compact RGB storage plus 24 KiB DMA staging; continuous CPU conversion. See [C6 streaming](../../docs/C6_STREAMING.md).
 
 **For detailed platform comparison, memory calculations, and implementation specifics**, see **[Platform Details](../../docs/PLATFORMS.md)**.
 
@@ -275,8 +278,8 @@ Supports ESP32, ESP32-S2, ESP32-S3, and ESP32-P4 with platform-specific optimiza
 **Common quick fixes:**
 - **Black screen** → Try `shift_driver = Hub75ShiftDriver::FM6126A` (most modern panels)
 - **Wrong colors** → Check R1/G1/B1/R2/G2/B2 pin mapping
-- **Scrambled display** → Try `FOUR_SCAN_32PX_HIGH` scan wiring for 32px panels with 1/8 scan
-- **Rows shift/jump incorrectly** → If panel uses SM5368-style row logic, try `row_decoder = Hub75RowDecoder::SM5368` on ESP32-S3 GDMA
+- **Scrambled display** → Try `SCAN_1_8_32PX_INTERLEAVED` or `SCAN_1_8_32PX_FULL` scan wiring for 32px panels with 1/8 scan
+- **Rows shift/jump incorrectly** → If panel uses SM5368-style row logic, try `row_decoder = Hub75RowDecoder::SM5368`
 
 **For complete debugging guide** (ghosting, flickering, multi-panel issues, platform-specific problems, error messages), see **[Troubleshooting Guide](../../docs/TROUBLESHOOTING.md)**.
 

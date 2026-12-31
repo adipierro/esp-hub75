@@ -11,8 +11,9 @@
 #include <esp_idf_version.h>
 #include <soc/soc_caps.h>  // For SOC_PARLIO_SUPPORTED and SOC_PARLIO_TX_CLK_SUPPORT_GATING
 
-// Only compile for chips with PARLIO peripheral (ESP32-P4, ESP32-C6, etc.)
-#ifdef SOC_PARLIO_SUPPORTED
+// PARLIO backend: ESP32-P4 only (ESP32-C6 uses parlio_stream/parlio_stream_dma.cpp).
+// Guarded here because PlatformIO compiles every source under src/.
+#ifdef CONFIG_IDF_TARGET_ESP32P4
 
 #include "parlio_dma.h"
 #include "../../color/color_convert.h"  // For RGB565 scaling utilities
@@ -27,6 +28,16 @@
 #include <esp_cache.h>
 
 static const char *const TAG = "ParlioDma";
+
+// ESP-IDF 5.5.5 and 6.0.1 replaced parlio_tx_unit_config_t::sample_edge with shift_edge.
+// The two share a union and their enums are numbered in opposite orders, so a sample
+// edge and its opposite shift edge store the same value.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 1) || \
+    (ESP_IDF_VERSION_MAJOR == 5 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 5))
+#define HUB75_PARLIO_HAS_SHIFT_EDGE 1
+#else
+#define HUB75_PARLIO_HAS_SHIFT_EDGE 0
+#endif
 
 namespace hub75 {
 
@@ -49,7 +60,9 @@ enum HUB75WordBits : uint16_t {
 
 // Address field (not individual bits)
 constexpr int ADDR_SHIFT = 10;
-constexpr uint16_t ADDR_MASK = 0x1F;  // 5-bit address (0-31)
+constexpr uint16_t SM5368_CLK_MASK = 1u << (ADDR_SHIFT + 0);
+constexpr uint16_t SM5368_BK_MASK = 1u << (ADDR_SHIFT + 1);
+constexpr uint16_t SM5368_DATA_MASK = 1u << (ADDR_SHIFT + 2);
 
 // Combined RGB masks (used for clearing RGB bits in buffers)
 constexpr uint16_t RGB_UPPER_MASK = (1 << R1_BIT) | (1 << G1_BIT) | (1 << B1_BIT);
@@ -72,16 +85,15 @@ ParlioDma::ParlioDma(const Hub75Config &config)
       layout_cols_(config.layout_cols),
       virtual_width_(config.panel_width * config.layout_cols),
       virtual_height_(config.panel_height * config.layout_rows),
-      // Use helper function to compute DMA width (doubles for four-scan panels)
-      dma_width_(
-          get_effective_dma_width(config.scan_wiring, config.panel_width, config.layout_rows, config.layout_cols)),
-      scan_wiring_(config.scan_wiring),
+      // DMA width: panel_width * fold * layout_rows * layout_cols
+      dma_width_(get_effective_dma_width(config)),
+      scan_geometry_(resolve_scan_geometry(config)),
       layout_(config.layout),
-      needs_scan_remap_(config.scan_wiring != Hub75ScanWiring::STANDARD_TWO_SCAN),
+      needs_scan_remap_(scan_geometry_.fold != 1),
       needs_layout_remap_(config.layout != Hub75PanelLayout::HORIZONTAL),
       rotation_(config.rotation),
-      // Use helper function to compute num_rows (halves for four-scan panels)
-      num_rows_(get_effective_num_rows(config.scan_wiring, config.panel_height)),
+      // Row addresses: panel_height / (2 * fold)
+      num_rows_(get_effective_num_rows(config)),
       dma_buffers_{nullptr, nullptr},
       row_buffers_{nullptr, nullptr},
       front_idx_(0),
@@ -91,7 +103,7 @@ ParlioDma::ParlioDma(const Hub75Config &config)
       intensity_(1.0f),
       transfer_started_(false) {
   // Initialize transmit config
-  // Note: For four-scan panels, dma_width_ is doubled and num_rows_ is halved
+  // Note: For four- and eight-scan panels, dma_width_ is multiplied and num_rows_ divided by scan_geometry_.fold
   // to match the physical shift register layout
   transmit_config_.idle_value = 1 << OE_BIT;  // make sure nothing lights up when in idle
   transmit_config_.bitscrambler_program = nullptr;
@@ -111,14 +123,9 @@ bool ParlioDma::init() {
   );
   ESP_LOGI(TAG, "Panel: %dx%d, Layout: %dx%d, Virtual: %dx%d", panel_width_, panel_height_, layout_cols_, layout_rows_,
            virtual_width_, virtual_height_);
-  ESP_LOGI(TAG, "DMA config: %dx%d (width x rows), four-scan: %s", dma_width_, num_rows_,
-           is_four_scan_wiring(scan_wiring_) ? "yes" : "no");
+  ESP_LOGI(TAG, "DMA config: %dx%d (width x rows), scan: %s", dma_width_, num_rows_, scan_type_name(scan_geometry_));
   ESP_LOGI(TAG, "Bit depth: %d", bit_depth_);
-
-  if (config_.row_decoder != Hub75RowDecoder::BINARY) {
-    ESP_LOGE(TAG, "Row decoder mode is not supported on PARLIO backend yet");
-    return false;
-  }
+  ESP_LOGI(TAG, "Row decoder: %s", row_decoder_name(config_.row_decoder));
 
   // Calculate BCM timings first
   calculate_bcm_timings();
@@ -262,7 +269,12 @@ void ParlioDma::configure_parlio() {
       .trans_queue_depth = 4,  // Match ESP-IDF example (was: num_rows_ * bit_depth_)
       .max_transfer_size = max_buffer_size * sizeof(uint16_t),
       .dma_burst_size = 0,  // Default
+#if HUB75_PARLIO_HAS_SHIFT_EDGE
+      // Shift data on the falling edge so the panel samples it on the rising edge
+      .shift_edge = config_.clk_phase_inverted ? PARLIO_SHIFT_EDGE_POS : PARLIO_SHIFT_EDGE_NEG,
+#else
       .sample_edge = config_.clk_phase_inverted ? PARLIO_SAMPLE_EDGE_NEG : PARLIO_SAMPLE_EDGE_POS,
+#endif
       .bit_pack_order = PARLIO_BIT_PACK_ORDER_LSB,  // Explicit LSB to match ESP-IDF example
       .flags = {
 #ifdef SOC_PARLIO_TX_CLK_SUPPORT_GATING
@@ -535,7 +547,8 @@ void ParlioDma::stop_transfer() {
 
 void ParlioDma::initialize_buffer_internal(BitPlaneBuffer *buffers) {
   for (int row = 0; row < num_rows_; row++) {
-    uint16_t row_addr = row & ADDR_MASK;  // 5-bit address for PARLIO
+    const uint16_t row_addr = row_address_bits(config_.row_decoder, row, num_rows_);
+    const bool is_sm5368 = config_.row_decoder == Hub75RowDecoder::SM5368;
 
     for (int bit = 0; bit < bit_depth_; bit++) {
       int idx = (row * bit_depth_) + bit;
@@ -563,6 +576,15 @@ void ParlioDma::initialize_buffer_internal(BitPlaneBuffer *buffers) {
         // LAT pulse on last pixel
         if (x == bp.pixel_words - 1) {
           word |= (1 << LAT_BIT);
+        }
+
+        // SM5368 panels use shift-style row selection instead of binary ABCDE address lines.
+        // Encode the row pulse at the tail of bit-plane 0's pixel section, alongside LAT.
+        if (is_sm5368 && bit == 0 && bp.pixel_words >= 2 && x >= bp.pixel_words - 2) {
+          word |= ((row == 0) ? SM5368_DATA_MASK : 0) | SM5368_BK_MASK;
+          if (x == bp.pixel_words - 1) {
+            word |= SM5368_CLK_MASK;
+          }
         }
 
         // RGB data = 0 (will be set by draw_pixels)
@@ -858,6 +880,9 @@ HUB75_IRAM void ParlioDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint1
     return;
   }
 
+  // Source rows stay buffer-width apart however the draw is clipped
+  const uint16_t source_width = w;
+
   // Clip to display bounds
   if (x + w > rotated_width) [[unlikely]] {
     w = rotated_width - x;
@@ -870,6 +895,8 @@ HUB75_IRAM void ParlioDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint1
   const size_t pixel_stride = (format == Hub75PixelFormat::RGB888)   ? 3
                               : (format == Hub75PixelFormat::RGB565) ? 2
                                                                      : /* RGB888_32 */ 4;
+
+  const size_t source_row_skip = static_cast<size_t>(source_width - w) * pixel_stride;
 
   // Check if we can use identity fast path (no coordinate transforms needed)
   const bool identity_transform = (rotation_ == Hub75Rotation::ROTATE_0) && !needs_layout_remap_ && !needs_scan_remap_;
@@ -896,7 +923,7 @@ HUB75_IRAM void ParlioDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint1
       } else {
         // Full coordinate transformation pipeline
         auto transformed = transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_,
-                                                scan_wiring_, panel_width_, panel_height_, layout_rows_, layout_cols_,
+                                                scan_geometry_, panel_width_, panel_height_, layout_rows_, layout_cols_,
                                                 virtual_width_, virtual_height_, dma_width_, num_rows_);
         px = transformed.x;
         row = transformed.row;
@@ -935,6 +962,7 @@ HUB75_IRAM void ParlioDma::draw_pixels(uint16_t x, uint16_t y, uint16_t w, uint1
         bp.data[px] = word;
       }
     }
+    pixel_ptr += source_row_skip;
   }
 
   // Flush cache for DMA visibility (if not in double buffer mode)
@@ -1038,7 +1066,7 @@ HUB75_IRAM void ParlioDma::fill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, 
       } else {
         // Full coordinate transformation pipeline
         auto transformed = transform_coordinate(px, py, rotation_, needs_layout_remap_, needs_scan_remap_, layout_,
-                                                scan_wiring_, panel_width_, panel_height_, layout_rows_, layout_cols_,
+                                                scan_geometry_, panel_width_, panel_height_, layout_rows_, layout_cols_,
                                                 virtual_width_, virtual_height_, dma_width_, num_rows_);
         px = transformed.x;
         row = transformed.row;
@@ -1092,4 +1120,4 @@ void ParlioDma::flip_buffer() {
 
 }  // namespace hub75
 
-#endif  // SOC_PARLIO_SUPPORTED
+#endif  // CONFIG_IDF_TARGET_ESP32P4

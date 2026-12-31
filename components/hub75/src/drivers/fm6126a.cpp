@@ -16,10 +16,6 @@ namespace hub75 {
 
 static const char *const TAG = "FM6126A";
 
-#define CLK_PULSE \
-  gpio_set_level((gpio_num_t) pins.clk, 1); \
-  gpio_set_level((gpio_num_t) pins.clk, 0);
-
 void DriverInit::fm6126a_init(const Hub75Pins &pins, uint16_t pixels_per_row) {
   ESP_LOGI(TAG, "Initializing FM6126A shift driver (pixels_per_row=%d)", pixels_per_row);
 
@@ -47,7 +43,7 @@ void DriverInit::fm6126a_init(const Hub75Pins &pins, uint16_t pixels_per_row) {
     if (i > pixels_per_row - 12) {
       gpio_set_level((gpio_num_t) pins.lat, 1);
     }
-    CLK_PULSE;
+    pulse_clock(pins.clk);
   }
   gpio_set_level((gpio_num_t) pins.lat, 0);
 
@@ -59,7 +55,7 @@ void DriverInit::fm6126a_init(const Hub75Pins &pins, uint16_t pixels_per_row) {
     if (i > pixels_per_row - 13) {
       gpio_set_level((gpio_num_t) pins.lat, 1);
     }
-    CLK_PULSE;
+    pulse_clock(pins.clk);
   }
   gpio_set_level((gpio_num_t) pins.lat, 0);
 
@@ -68,21 +64,23 @@ void DriverInit::fm6126a_init(const Hub75Pins &pins, uint16_t pixels_per_row) {
     gpio_set_level((gpio_num_t) pin, 0);
   }
   for (int i = 0; i < pixels_per_row; i++) {
-    CLK_PULSE;
+    pulse_clock(pins.clk);
   }
 
   // 6. Latch and enable display
   gpio_set_level((gpio_num_t) pins.lat, 1);
-  CLK_PULSE;
+  pulse_clock(pins.clk);
   gpio_set_level((gpio_num_t) pins.lat, 0);
   gpio_set_level((gpio_num_t) pins.oe, 0);
-  CLK_PULSE;
+  pulse_clock(pins.clk);
 
   ESP_LOGI(TAG, "FM6126A initialized successfully");
 }
 
 esp_err_t DriverInit::initialize(const Hub75Config &config) {
-  uint16_t pixels_per_row = config.panel_width * config.layout_cols;
+  // Every panel in the layout and both halves of a four-scan panel share one serial
+  // shift chain, so register writes must clock through the full DMA row width.
+  const uint16_t pixels_per_row = get_effective_dma_width(config);
 
   switch (config.shift_driver) {
     case Hub75ShiftDriver::GENERIC:
@@ -98,11 +96,9 @@ esp_err_t DriverInit::initialize(const Hub75Config &config) {
 
     case Hub75ShiftDriver::DP3246:
       if (!config.clk_phase_inverted) {
-        ESP_LOGW(TAG, "DP3246: clk_phase_inverted should be true (rising-edge clock)");
+        ESP_LOGW(TAG, "DP3246: clk_phase_inverted should be true");
       }
-      // Program the entire physical shift chain, including vertical panels and four-scan expansion.
-      dp3246_init(config.pins, get_effective_dma_width(config.scan_wiring, config.panel_width, config.layout_rows,
-                                                       config.layout_cols));
+      dp3246_init(config.pins, pixels_per_row);
       return ESP_OK;
 
     case Hub75ShiftDriver::MBI5124:
